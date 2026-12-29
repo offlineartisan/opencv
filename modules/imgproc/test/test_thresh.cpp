@@ -40,6 +40,8 @@
 //M*/
 
 #include "test_precomp.hpp"
+#include <cstring>
+#include <limits>
 
 namespace opencv_test { namespace {
 
@@ -380,5 +382,157 @@ INSTANTIATE_TEST_CASE_P(/*nothing*/, Imgproc_Threshold_Masked_OutOfRange,
         testing::Values(THRESH_BINARY, THRESH_BINARY_INV, THRESH_TRUNC, THRESH_TOZERO, THRESH_TOZERO_INV)
     )
 );
+
+template <typename T>
+static void refThreshWithMask(const Mat& src, Mat& dst, const Mat& mask, T thresh, T maxval, int type)
+{
+    const int cn = src.channels();
+    for (int r = 0; r < src.rows; ++r)
+    {
+        const T* srow = src.ptr<T>(r);
+        T* drow = dst.ptr<T>(r);
+        const uchar* mrow = mask.ptr<uchar>(r);
+        for (int x = 0; x < src.cols; ++x)
+        {
+            if (mrow[x] != 0)
+            {
+                for (int c = 0; c < cn; ++c)
+                {
+                    const T v = srow[x * cn + c];
+                    T out = v;
+                    switch (type)
+                    {
+                    case THRESH_BINARY:     out = v > thresh ? maxval : T(0); break;
+                    case THRESH_BINARY_INV: out = v <= thresh ? maxval : T(0); break;
+                    case THRESH_TRUNC:      out = std::min(v, thresh); break;
+                    case THRESH_TOZERO:     out = v > thresh ? v : T(0); break;
+                    case THRESH_TOZERO_INV: out = v <= thresh ? v : T(0); break;
+                    default: break;
+                    }
+                    drow[x * cn + c] = out;
+                }
+            }
+        }
+    }
+}
+
+typedef testing::TestWithParam<std::tuple<int, int, int> > Imgproc_Threshold_Masked_Comprehensive;
+
+TEST_P(Imgproc_Threshold_Masked_Comprehensive, channels_tails_non255_inplace)
+{
+    const int depth = get<0>(GetParam());
+    const int cn = get<1>(GetParam());
+    const int threshType = get<2>(GetParam());
+
+    const double thresh = depth == CV_8U ? 127.0 : depth == CV_16U ? 30000.0 : depth == CV_16S ? -123.0 : 0.0;
+    const double maxval = depth == CV_8U ? 211.0 : depth == CV_16U ? 54321.0 : depth == CV_16S ? 12345.0 : 42.5;
+    const int widths[] = {1, 3, 7, 8, 15, 16, 17, 31, 32, 33, 65};
+
+    RNG rng(123456 + depth * 101 + cn * 17 + threshType);
+    for (int width : widths)
+    {
+        for (int useROI = 0; useROI <= 1; ++useROI)
+        {
+            const Size sz(width, 5);
+            const Size fullSz = useROI ? Size(width + 5, sz.height + 3) : sz;
+            const Rect roi(useROI ? 2 : 0, useROI ? 1 : 0, sz.width, sz.height);
+
+            Mat srcFull(fullSz, CV_MAKETYPE(depth, cn));
+            Mat initFull(fullSz, CV_MAKETYPE(depth, cn));
+            Mat srcFlat = srcFull.reshape(1);
+            Mat initFlat = initFull.reshape(1);
+            rng.fill(srcFlat, RNG::UNIFORM, Scalar::all(depth == CV_16S || depth == CV_32F || depth == CV_64F ? -500 : 0),
+                     Scalar::all(depth == CV_8U ? 256 : 50000));
+            rng.fill(initFlat, RNG::UNIFORM, Scalar::all(10), Scalar::all(200));
+
+            Mat maskFull(fullSz, CV_8UC1);
+            for (int r = 0; r < fullSz.height; ++r)
+            {
+                uchar* mp = maskFull.ptr<uchar>(r);
+                for (int c = 0; c < fullSz.width; ++c)
+                {
+                    const int k = (r * 31 + c * 17 + width) % 6;
+                    static const uchar maskVals[6] = {0, 1, 2, 0, 127, 255};
+                    mp[c] = maskVals[k];
+                }
+            }
+
+            Mat src = srcFull(roi);
+            Mat mask = maskFull(roi);
+            Mat dstFull = initFull.clone();
+            Mat dst = dstFull(roi);
+            Mat refFull = initFull.clone();
+            Mat ref = refFull(roi);
+
+            cv::thresholdWithMask(src, dst, mask, thresh, maxval, threshType);
+
+            if (depth == CV_8U)       refThreshWithMask<uchar>(src, ref, mask, (uchar)thresh, (uchar)maxval, threshType);
+            else if (depth == CV_16U) refThreshWithMask<ushort>(src, ref, mask, (ushort)thresh, (ushort)maxval, threshType);
+            else if (depth == CV_16S) refThreshWithMask<short>(src, ref, mask, (short)thresh, (short)maxval, threshType);
+            else if (depth == CV_32F) refThreshWithMask<float>(src, ref, mask, (float)thresh, (float)maxval, threshType);
+            else if (depth == CV_64F) refThreshWithMask<double>(src, ref, mask, thresh, maxval, threshType);
+
+            ASSERT_EQ(0, cvtest::norm(dstFull, refFull, NORM_INF))
+                << "depth=" << depth << " cn=" << cn << " type=" << threshType << " w=" << width << " roi=" << useROI;
+
+            // Verify in-place (src == dst) preserves unmasked pixels and matches reference
+            if (!useROI)
+            {
+                Mat inplace = src.clone();
+                Mat refInplace = src.clone();
+                cv::thresholdWithMask(inplace, inplace, mask, thresh, maxval, threshType);
+                if (depth == CV_8U)       refThreshWithMask<uchar>(src, refInplace, mask, (uchar)thresh, (uchar)maxval, threshType);
+                else if (depth == CV_16U) refThreshWithMask<ushort>(src, refInplace, mask, (ushort)thresh, (ushort)maxval, threshType);
+                else if (depth == CV_16S) refThreshWithMask<short>(src, refInplace, mask, (short)thresh, (short)maxval, threshType);
+                else if (depth == CV_32F) refThreshWithMask<float>(src, refInplace, mask, (float)thresh, (float)maxval, threshType);
+                else if (depth == CV_64F) refThreshWithMask<double>(src, refInplace, mask, thresh, maxval, threshType);
+                ASSERT_EQ(0, cvtest::norm(inplace, refInplace, NORM_INF))
+                    << "in-place depth=" << depth << " cn=" << cn << " type=" << threshType << " w=" << width;
+            }
+        }
+    }
+}
+
+INSTANTIATE_TEST_CASE_P(/*nothing*/, Imgproc_Threshold_Masked_Comprehensive,
+    testing::Combine(
+        testing::Values(CV_8U, CV_16U, CV_16S, CV_32F, CV_64F),
+        testing::Values(1, 2, 3, 4, 5),
+        testing::Values(THRESH_BINARY, THRESH_BINARY_INV, THRESH_TRUNC, THRESH_TOZERO, THRESH_TOZERO_INV)
+    )
+);
+
+TEST(Imgproc_Threshold, masked_float_specials_and_bad_type)
+{
+    const int types[] = {THRESH_BINARY, THRESH_BINARY_INV, THRESH_TRUNC, THRESH_TOZERO, THRESH_TOZERO_INV};
+    const float fvals[] = {
+        -std::numeric_limits<float>::infinity(), -10.0f, -0.0f, +0.0f, 10.0f,
+        std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()
+    };
+    const int n = 35; // exercises both 4-vector and 1-vector SIMD plus scalar tail
+    Mat src32(1, n, CV_32FC1), src64(1, n, CV_64FC1), mask(1, n, CV_8UC1);
+    for (int i = 0; i < n; ++i)
+    {
+        float v = fvals[i % 7];
+        src32.at<float>(0, i) = v;
+        src64.at<double>(0, i) = (double)v;
+        mask.at<uchar>(0, i) = (i % 3 == 0) ? 0 : (uchar)((i % 5) + 1);
+    }
+
+    for (int t : types)
+    {
+        Mat dst32(1, n, CV_32FC1, Scalar::all(7.5)), ref32 = dst32.clone();
+        cv::thresholdWithMask(src32, dst32, mask, 0.0, 42.0, t);
+        refThreshWithMask<float>(src32, ref32, mask, 0.0f, 42.0f, t);
+        ASSERT_EQ(0, std::memcmp(dst32.data, ref32.data, (size_t)n * sizeof(float))) << "CV_32F bit mismatch type=" << t;
+
+        Mat dst64(1, n, CV_64FC1, Scalar::all(7.5)), ref64 = dst64.clone();
+        cv::thresholdWithMask(src64, dst64, mask, 0.0, 42.0, t);
+        refThreshWithMask<double>(src64, ref64, mask, 0.0, 42.0, t);
+        ASSERT_EQ(0, std::memcmp(dst64.data, ref64.data, (size_t)n * sizeof(double))) << "CV_64F bit mismatch type=" << t;
+    }
+
+    Mat badSrc(4, 4, CV_8UC1, Scalar::all(5)), badDst(4, 4, CV_8UC1, Scalar::all(0)), badMask(4, 4, CV_8UC1, Scalar::all(1));
+    EXPECT_THROW(cv::thresholdWithMask(badSrc, badDst, badMask, 10, 255, 5), cv::Exception);
+}
 
 }} // namespace

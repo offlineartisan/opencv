@@ -37,6 +37,35 @@ PERF_TEST_P(Size_MatType_ThreshType, threshold,
     SANITY_CHECK(dst);
 }
 
+PERF_TEST_P(Size_MatType_ThreshType, thresholdWithMask,
+            testing::Combine(
+                testing::Values(szVGA, sz1080p),
+                testing::Values(CV_8UC1, CV_8UC3, CV_8UC4, CV_16UC1, CV_16SC1, CV_32FC1, CV_64FC1),
+                ThreshType::all()
+                )
+            )
+{
+    Size sz = get<0>(GetParam());
+    int type = get<1>(GetParam());
+    ThreshType threshType = get<2>(GetParam());
+
+    Mat src(sz, type);
+    Mat dst(sz, type, Scalar::all(0));
+    Mat mask = Mat::zeros(sz, CV_8UC1);
+    RotatedRect ellipseRect((Point2f)Point(sz.width / 2, sz.height / 2), (Size2f)sz, 0);
+    ellipse(mask, ellipseRect, Scalar::all(255), FILLED);
+
+    double thresh = theRNG().uniform(1, 254);
+    double maxval = theRNG().uniform(1, 254);
+
+    declare.in(src, mask, WARMUP_RNG).out(dst);
+
+    int runs = (sz.width <= 640) ? 20 : 5;
+    TEST_CYCLE_MULTIRUN(runs) cv::thresholdWithMask(src, dst, mask, thresh, maxval, threshType);
+
+    SANITY_CHECK_NOTHING();
+}
+
 typedef perf::TestBaseWithParam<Size> Size_Only;
 
 PERF_TEST_P(Size_Only, threshold_otsu, testing::Values(TYPICAL_MAT_SIZES))
