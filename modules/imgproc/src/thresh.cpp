@@ -119,57 +119,439 @@ static void threshGeneric(Size roi, const T* src, size_t src_step, T* dst,
     }
 }
 
+template <int Type, typename T>
+static inline T threshScalarOp(const T& src, const T& thresh, const T& maxval)
+{
+    CV_UNUSED(maxval);
+    if constexpr (Type == THRESH_BINARY)
+        return threshBinary<T>(src, thresh, maxval);
+    else if constexpr (Type == THRESH_BINARY_INV)
+        return threshBinaryInv<T>(src, thresh, maxval);
+    else if constexpr (Type == THRESH_TRUNC)
+        return threshTrunc<T>(src, thresh);
+    else if constexpr (Type == THRESH_TOZERO)
+        return threshToZero<T>(src, thresh);
+    else
+        return threshToZeroInv<T>(src, thresh);
+}
+
+#if (CV_SIMD || CV_SIMD_SCALABLE)
+template <typename T> struct ThreshMaskVecTraits;
+
+template <> struct ThreshMaskVecTraits<uchar>
+{
+    static constexpr bool has_simd = true;
+    static inline v_uint8 setall(uchar v) { return vx_setall_u8(v); }
+    static inline v_uint8 load_nmask(const uchar* m) { return v_eq(vx_load(m), vx_setzero_u8()); }
+    static inline v_uint8 from_nmask_u8(const v_uint8& nm) { return nm; }
+};
+
+template <> struct ThreshMaskVecTraits<ushort>
+{
+    static constexpr bool has_simd = true;
+    static inline v_uint16 setall(ushort v) { return vx_setall_u16(v); }
+    static inline v_uint16 load_nmask(const uchar* m) { return v_eq(vx_load_expand(m), vx_setzero_u16()); }
+    static inline v_uint16 from_nmask_u8(const v_uint8& nm) { return v_reinterpret_as_u16(nm); }
+};
+
+template <> struct ThreshMaskVecTraits<short>
+{
+    static constexpr bool has_simd = true;
+    static inline v_int16 setall(short v) { return vx_setall_s16(v); }
+    static inline v_int16 load_nmask(const uchar* m) { return v_reinterpret_as_s16(v_eq(vx_load_expand(m), vx_setzero_u16())); }
+    static inline v_int16 from_nmask_u8(const v_uint8& nm) { return v_reinterpret_as_s16(nm); }
+};
+
+template <> struct ThreshMaskVecTraits<float>
+{
+    static constexpr bool has_simd = true;
+    static inline v_float32 setall(float v) { return vx_setall_f32(v); }
+    static inline v_float32 load_nmask(const uchar* m) { return v_reinterpret_as_f32(v_eq(vx_load_expand_q(m), vx_setzero_u32())); }
+    static inline v_float32 from_nmask_u8(const v_uint8& nm) { return v_reinterpret_as_f32(nm); }
+};
+
+template <> struct ThreshMaskVecTraits<double>
+{
+#if (CV_SIMD_64F || CV_SIMD_SCALABLE_64F)
+    static constexpr bool has_simd = true;
+    static inline v_float64 setall(double v) { return vx_setall_f64(v); }
+#else
+    static constexpr bool has_simd = false;
+#endif
+};
+
+template <int Type, typename T, typename Vec>
+static inline Vec threshVecOp(const Vec& v, const Vec& v_thresh, const Vec& v_maxval)
+{
+    CV_UNUSED(v_maxval);
+    if constexpr (Type == THRESH_BINARY)
+        return v_and(v_lt(v_thresh, v), v_maxval);
+    else if constexpr (Type == THRESH_BINARY_INV)
+        return v_and(v_le(v, v_thresh), v_maxval);
+    else if constexpr (Type == THRESH_TRUNC)
+    {
+        if constexpr (std::is_floating_point<T>::value)
+            return v_select(v_lt(v_thresh, v), v_thresh, v);
+        else
+            return v_min(v, v_thresh);
+    }
+    else if constexpr (Type == THRESH_TOZERO)
+        return v_and(v_lt(v_thresh, v), v);
+    else
+        return v_and(v_le(v, v_thresh), v);
+}
+
+template <int Type, typename T, typename Vec>
+static inline int threshMaskRowC1SIMD(const T* src, T* dst, const uchar* mask, int width,
+                                      const Vec& v_thresh, const Vec& v_maxval)
+{
+    int j = 0;
+    const int vlanes = VTraits<Vec>::vlanes();
+
+    if constexpr (sizeof(T) == 1)
+    {
+        const v_uint8 v_zero = vx_setzero_u8();
+        for (; j <= width - 2 * vlanes; j += 2 * vlanes)
+        {
+            v_uint8 nm0 = v_eq(vx_load(mask + j), v_zero);
+            v_uint8 nm1 = v_eq(vx_load(mask + j + vlanes), v_zero);
+            v_uint8 r0 = threshVecOp<Type, T>(vx_load(src + j), v_thresh, v_maxval);
+            v_uint8 r1 = threshVecOp<Type, T>(vx_load(src + j + vlanes), v_thresh, v_maxval);
+            v_store(dst + j,          v_select(nm0, vx_load(dst + j),          r0));
+            v_store(dst + j + vlanes, v_select(nm1, vx_load(dst + j + vlanes), r1));
+        }
+        if (j <= width - vlanes)
+        {
+            v_uint8 nm = v_eq(vx_load(mask + j), v_zero);
+            v_uint8 r = threshVecOp<Type, T>(vx_load(src + j), v_thresh, v_maxval);
+            v_store(dst + j, v_select(nm, vx_load(dst + j), r));
+            j += vlanes;
+        }
+    }
+    else if constexpr (sizeof(T) == 2)
+    {
+        const int vlanes8 = VTraits<v_uint8>::vlanes();
+        const v_uint8 v_zero8 = vx_setzero_u8();
+        for (; j <= width - vlanes8; j += vlanes8)
+        {
+            v_uint8 nm = v_eq(vx_load(mask + j), v_zero8);
+            v_uint8 nm0, nm1;
+            v_zip(nm, nm, nm0, nm1);
+            Vec r0 = threshVecOp<Type, T>(vx_load(src + j), v_thresh, v_maxval);
+            Vec r1 = threshVecOp<Type, T>(vx_load(src + j + vlanes), v_thresh, v_maxval);
+            v_store(dst + j,          v_select(ThreshMaskVecTraits<T>::from_nmask_u8(nm0), vx_load(dst + j),          r0));
+            v_store(dst + j + vlanes, v_select(ThreshMaskVecTraits<T>::from_nmask_u8(nm1), vx_load(dst + j + vlanes), r1));
+        }
+        if (j <= width - vlanes)
+        {
+            Vec nm = ThreshMaskVecTraits<T>::load_nmask(mask + j);
+            Vec r = threshVecOp<Type, T>(vx_load(src + j), v_thresh, v_maxval);
+            v_store(dst + j, v_select(nm, vx_load(dst + j), r));
+            j += vlanes;
+        }
+    }
+    else if constexpr (sizeof(T) == 4)
+    {
+        const int vlanes8 = VTraits<v_uint8>::vlanes();
+        const v_uint8 v_zero8 = vx_setzero_u8();
+        for (; j <= width - vlanes8; j += vlanes8)
+        {
+            v_uint8 nm = v_eq(vx_load(mask + j), v_zero8);
+            v_uint8 nm0, nm1, nm00, nm01, nm10, nm11;
+            v_zip(nm, nm, nm0, nm1);
+            v_zip(nm0, nm0, nm00, nm01);
+            v_zip(nm1, nm1, nm10, nm11);
+            Vec r0 = threshVecOp<Type, T>(vx_load(src + j),              v_thresh, v_maxval);
+            Vec r1 = threshVecOp<Type, T>(vx_load(src + j + vlanes),     v_thresh, v_maxval);
+            Vec r2 = threshVecOp<Type, T>(vx_load(src + j + 2 * vlanes), v_thresh, v_maxval);
+            Vec r3 = threshVecOp<Type, T>(vx_load(src + j + 3 * vlanes), v_thresh, v_maxval);
+            v_store(dst + j,              v_select(ThreshMaskVecTraits<T>::from_nmask_u8(nm00), vx_load(dst + j),              r0));
+            v_store(dst + j + vlanes,     v_select(ThreshMaskVecTraits<T>::from_nmask_u8(nm01), vx_load(dst + j + vlanes),     r1));
+            v_store(dst + j + 2 * vlanes, v_select(ThreshMaskVecTraits<T>::from_nmask_u8(nm10), vx_load(dst + j + 2 * vlanes), r2));
+            v_store(dst + j + 3 * vlanes, v_select(ThreshMaskVecTraits<T>::from_nmask_u8(nm11), vx_load(dst + j + 3 * vlanes), r3));
+        }
+        for (; j <= width - vlanes; j += vlanes)
+        {
+            Vec nm = ThreshMaskVecTraits<T>::load_nmask(mask + j);
+            Vec r = threshVecOp<Type, T>(vx_load(src + j), v_thresh, v_maxval);
+            v_store(dst + j, v_select(nm, vx_load(dst + j), r));
+        }
+    }
+#if (CV_SIMD_64F || CV_SIMD_SCALABLE_64F)
+    else if constexpr (sizeof(T) == 8)
+    {
+        const int vlanes32 = VTraits<v_uint32>::vlanes();
+        const v_uint32 v_zero32 = vx_setzero_u32();
+        for (; j <= width - vlanes32; j += vlanes32)
+        {
+            v_uint32 nm = v_eq(vx_load_expand_q(mask + j), v_zero32);
+            v_uint32 nm0, nm1;
+            v_zip(nm, nm, nm0, nm1);
+            Vec r0 = threshVecOp<Type, T>(vx_load(src + j),          v_thresh, v_maxval);
+            Vec r1 = threshVecOp<Type, T>(vx_load(src + j + vlanes), v_thresh, v_maxval);
+            v_store(dst + j,          v_select(v_reinterpret_as_f64(nm0), vx_load(dst + j),          r0));
+            v_store(dst + j + vlanes, v_select(v_reinterpret_as_f64(nm1), vx_load(dst + j + vlanes), r1));
+        }
+    }
+#endif
+    return j;
+}
+
+template <int Type, typename T, typename Vec>
+static inline int threshMaskRowMultiSIMD(const T* src, T* dst, const uchar* mask, int width, int cn,
+                                         const Vec& v_thresh, const Vec& v_maxval)
+{
+    int j = 0;
+    const int vlanes = VTraits<Vec>::vlanes();
+
+    if constexpr (sizeof(T) <= 4)
+    {
+        if (cn == 2)
+        {
+            for (; j <= width - vlanes; j += vlanes)
+            {
+                Vec nm = ThreshMaskVecTraits<T>::load_nmask(mask + j);
+                Vec nm0, nm1;
+                v_zip(nm, nm, nm0, nm1);
+                const T* s = src + (size_t)j * 2;
+                T* d = dst + (size_t)j * 2;
+                v_store(d,          v_select(nm0, vx_load(d),          threshVecOp<Type, T>(vx_load(s),          v_thresh, v_maxval)));
+                v_store(d + vlanes, v_select(nm1, vx_load(d + vlanes), threshVecOp<Type, T>(vx_load(s + vlanes), v_thresh, v_maxval)));
+            }
+        }
+        else if (cn == 3)
+        {
+            T maskbuf[VTraits<Vec>::max_nlanes * 3] = {};
+            for (; j <= width - vlanes; j += vlanes)
+            {
+                Vec nm = ThreshMaskVecTraits<T>::load_nmask(mask + j);
+                v_store_interleave(maskbuf, nm, nm, nm);
+                Vec m0 = vx_load(maskbuf);
+                Vec m1 = vx_load(maskbuf + vlanes);
+                Vec m2 = vx_load(maskbuf + 2 * vlanes);
+                const T* s = src + (size_t)j * 3;
+                T* d = dst + (size_t)j * 3;
+                v_store(d,              v_select(m0, vx_load(d),              threshVecOp<Type, T>(vx_load(s),              v_thresh, v_maxval)));
+                v_store(d + vlanes,     v_select(m1, vx_load(d + vlanes),     threshVecOp<Type, T>(vx_load(s + vlanes),     v_thresh, v_maxval)));
+                v_store(d + 2 * vlanes, v_select(m2, vx_load(d + 2 * vlanes), threshVecOp<Type, T>(vx_load(s + 2 * vlanes), v_thresh, v_maxval)));
+            }
+        }
+        else if (cn == 4)
+        {
+            for (; j <= width - vlanes; j += vlanes)
+            {
+                Vec nm = ThreshMaskVecTraits<T>::load_nmask(mask + j);
+                Vec nm0, nm1, nm00, nm01, nm10, nm11;
+                v_zip(nm, nm, nm0, nm1);
+                v_zip(nm0, nm0, nm00, nm01);
+                v_zip(nm1, nm1, nm10, nm11);
+                const T* s = src + (size_t)j * 4;
+                T* d = dst + (size_t)j * 4;
+                v_store(d,              v_select(nm00, vx_load(d),              threshVecOp<Type, T>(vx_load(s),              v_thresh, v_maxval)));
+                v_store(d + vlanes,     v_select(nm01, vx_load(d + vlanes),     threshVecOp<Type, T>(vx_load(s + vlanes),     v_thresh, v_maxval)));
+                v_store(d + 2 * vlanes, v_select(nm10, vx_load(d + 2 * vlanes), threshVecOp<Type, T>(vx_load(s + 2 * vlanes), v_thresh, v_maxval)));
+                v_store(d + 3 * vlanes, v_select(nm11, vx_load(d + 3 * vlanes), threshVecOp<Type, T>(vx_load(s + 3 * vlanes), v_thresh, v_maxval)));
+            }
+        }
+    }
+#if (CV_SIMD_64F || CV_SIMD_SCALABLE_64F)
+    else if constexpr (sizeof(T) == 8)
+    {
+        const int vlanes32 = VTraits<v_uint32>::vlanes();
+        const v_uint32 v_zero32 = vx_setzero_u32();
+        if (cn == 3)
+        {
+            T maskbuf[VTraits<Vec>::max_nlanes * 3] = {};
+            for (; j <= width - vlanes32; j += vlanes32)
+            {
+                v_uint32 nm = v_eq(vx_load_expand_q(mask + j), v_zero32);
+                v_uint32 nm0, nm1;
+                v_zip(nm, nm, nm0, nm1);
+                Vec f0 = v_reinterpret_as_f64(nm0);
+                Vec f1 = v_reinterpret_as_f64(nm1);
+
+                v_store_interleave(maskbuf, f0, f0, f0);
+                const T* s = src + (size_t)j * 3;
+                T* d = dst + (size_t)j * 3;
+                v_store(d,              v_select(vx_load(maskbuf),              vx_load(d),              threshVecOp<Type, T>(vx_load(s),              v_thresh, v_maxval)));
+                v_store(d + vlanes,     v_select(vx_load(maskbuf + vlanes),     vx_load(d + vlanes),     threshVecOp<Type, T>(vx_load(s + vlanes),     v_thresh, v_maxval)));
+                v_store(d + 2 * vlanes, v_select(vx_load(maskbuf + 2 * vlanes), vx_load(d + 2 * vlanes), threshVecOp<Type, T>(vx_load(s + 2 * vlanes), v_thresh, v_maxval)));
+
+                v_store_interleave(maskbuf, f1, f1, f1);
+                s += (size_t)vlanes * 3;
+                d += (size_t)vlanes * 3;
+                v_store(d,              v_select(vx_load(maskbuf),              vx_load(d),              threshVecOp<Type, T>(vx_load(s),              v_thresh, v_maxval)));
+                v_store(d + vlanes,     v_select(vx_load(maskbuf + vlanes),     vx_load(d + vlanes),     threshVecOp<Type, T>(vx_load(s + vlanes),     v_thresh, v_maxval)));
+                v_store(d + 2 * vlanes, v_select(vx_load(maskbuf + 2 * vlanes), vx_load(d + 2 * vlanes), threshVecOp<Type, T>(vx_load(s + 2 * vlanes), v_thresh, v_maxval)));
+            }
+        }
+        else if (cn == 2 || cn == 4)
+        {
+            for (; j <= width - vlanes32; j += vlanes32)
+            {
+                v_uint32 nm = v_eq(vx_load_expand_q(mask + j), v_zero32);
+                v_uint32 nm0, nm1;
+                v_zip(nm, nm, nm0, nm1);
+                Vec f0 = v_reinterpret_as_f64(nm0);
+                Vec f1 = v_reinterpret_as_f64(nm1);
+                if (cn == 2)
+                {
+                    Vec m00, m01, m10, m11;
+                    v_zip(f0, f0, m00, m01);
+                    v_zip(f1, f1, m10, m11);
+                    const T* s = src + (size_t)j * 2;
+                    T* d = dst + (size_t)j * 2;
+                    v_store(d,              v_select(m00, vx_load(d),              threshVecOp<Type, T>(vx_load(s),              v_thresh, v_maxval)));
+                    v_store(d + vlanes,     v_select(m01, vx_load(d + vlanes),     threshVecOp<Type, T>(vx_load(s + vlanes),     v_thresh, v_maxval)));
+                    v_store(d + 2 * vlanes, v_select(m10, vx_load(d + 2 * vlanes), threshVecOp<Type, T>(vx_load(s + 2 * vlanes), v_thresh, v_maxval)));
+                    v_store(d + 3 * vlanes, v_select(m11, vx_load(d + 3 * vlanes), threshVecOp<Type, T>(vx_load(s + 3 * vlanes), v_thresh, v_maxval)));
+                }
+                else
+                {
+                    Vec a0, a1, m0, m1, m2, m3;
+                    const T* s = src + (size_t)j * 4;
+                    T* d = dst + (size_t)j * 4;
+                    v_zip(f0, f0, a0, a1);
+                    v_zip(a0, a0, m0, m1);
+                    v_zip(a1, a1, m2, m3);
+                    v_store(d,              v_select(m0, vx_load(d),              threshVecOp<Type, T>(vx_load(s),              v_thresh, v_maxval)));
+                    v_store(d + vlanes,     v_select(m1, vx_load(d + vlanes),     threshVecOp<Type, T>(vx_load(s + vlanes),     v_thresh, v_maxval)));
+                    v_store(d + 2 * vlanes, v_select(m2, vx_load(d + 2 * vlanes), threshVecOp<Type, T>(vx_load(s + 2 * vlanes), v_thresh, v_maxval)));
+                    v_store(d + 3 * vlanes, v_select(m3, vx_load(d + 3 * vlanes), threshVecOp<Type, T>(vx_load(s + 3 * vlanes), v_thresh, v_maxval)));
+
+                    s += (size_t)vlanes * 4;
+                    d += (size_t)vlanes * 4;
+                    v_zip(f1, f1, a0, a1);
+                    v_zip(a0, a0, m0, m1);
+                    v_zip(a1, a1, m2, m3);
+                    v_store(d,              v_select(m0, vx_load(d),              threshVecOp<Type, T>(vx_load(s),              v_thresh, v_maxval)));
+                    v_store(d + vlanes,     v_select(m1, vx_load(d + vlanes),     threshVecOp<Type, T>(vx_load(s + vlanes),     v_thresh, v_maxval)));
+                    v_store(d + 2 * vlanes, v_select(m2, vx_load(d + 2 * vlanes), threshVecOp<Type, T>(vx_load(s + 2 * vlanes), v_thresh, v_maxval)));
+                    v_store(d + 3 * vlanes, v_select(m3, vx_load(d + 3 * vlanes), threshVecOp<Type, T>(vx_load(s + 3 * vlanes), v_thresh, v_maxval)));
+                }
+            }
+        }
+    }
+#endif
+    return j;
+}
+#endif
+
+template <int Type, typename T>
+static void threshGenericWithMaskImpl(const T* src, size_t src_step, T* dst, size_t dst_step,
+                                      const uchar* mask, size_t mask_step, Size roi, int cn,
+                                      T thresh, T maxval)
+{
+    if (cn == 1)
+    {
+#if (CV_SIMD || CV_SIMD_SCALABLE)
+        if constexpr (ThreshMaskVecTraits<T>::has_simd)
+        {
+            const auto v_thresh = ThreshMaskVecTraits<T>::setall(thresh);
+            const auto v_maxval = ThreshMaskVecTraits<T>::setall(maxval);
+            for (int i = 0; i < roi.height; i++, src += src_step, dst += dst_step, mask += mask_step)
+            {
+                int j = threshMaskRowC1SIMD<Type, T>(src, dst, mask, roi.width, v_thresh, v_maxval);
+                for (; j < roi.width; j++)
+                    if (mask[j] != 0)
+                        dst[j] = threshScalarOp<Type, T>(src[j], thresh, maxval);
+            }
+            vx_cleanup();
+            return;
+        }
+#endif
+        for (int i = 0; i < roi.height; i++, src += src_step, dst += dst_step, mask += mask_step)
+            for (int j = 0; j < roi.width; j++)
+                if (mask[j] != 0)
+                    dst[j] = threshScalarOp<Type, T>(src[j], thresh, maxval);
+    }
+    else
+    {
+#if (CV_SIMD || CV_SIMD_SCALABLE)
+        if constexpr (ThreshMaskVecTraits<T>::has_simd)
+        {
+            if (cn >= 2 && cn <= 4)
+            {
+                const auto v_thresh = ThreshMaskVecTraits<T>::setall(thresh);
+                const auto v_maxval = ThreshMaskVecTraits<T>::setall(maxval);
+                for (int i = 0; i < roi.height; i++, src += src_step, dst += dst_step, mask += mask_step)
+                {
+                    int j = threshMaskRowMultiSIMD<Type, T>(src, dst, mask, roi.width, cn, v_thresh, v_maxval);
+                    for (; j < roi.width; j++)
+                    {
+                        if (mask[j] != 0)
+                        {
+                            const T* s = src + (size_t)j * cn;
+                            T* d = dst + (size_t)j * cn;
+                            for (int c = 0; c < cn; c++)
+                                d[c] = threshScalarOp<Type, T>(s[c], thresh, maxval);
+                        }
+                    }
+                }
+                vx_cleanup();
+                return;
+            }
+        }
+#endif
+        for (int i = 0; i < roi.height; i++, src += src_step, dst += dst_step, mask += mask_step)
+        {
+            for (int j = 0; j < roi.width; j++)
+            {
+                if (mask[j] != 0)
+                {
+                    const T* s = src + (size_t)j * cn;
+                    T* d = dst + (size_t)j * cn;
+                    for (int c = 0; c < cn; c++)
+                        d[c] = threshScalarOp<Type, T>(s[c], thresh, maxval);
+                }
+            }
+        }
+    }
+}
+
 template <typename T>
 static void threshGenericWithMask(const Mat& _src, Mat& _dst, const Mat& _mask,
                                   T thresh, T maxval, int type)
 {
     Size roi = _src.size();
     const int cn = _src.channels();
-    roi.width *= cn;
-    size_t src_step = _src.step/_src.elemSize1();
-    size_t dst_step = _dst.step/_src.elemSize1();
+    size_t src_step = _src.step / _src.elemSize1();
+    size_t dst_step = _dst.step / _dst.elemSize1();
+    size_t mask_step = _mask.step;
+
+    if (_src.isContinuous() && _dst.isContinuous() && _mask.isContinuous() &&
+        (uint64)roi.width * (uint64)roi.height <= (uint64)INT_MAX / (uint64)cn)
+    {
+        roi.width *= roi.height;
+        roi.height = 1;
+        src_step = dst_step = (size_t)roi.width * cn;
+        mask_step = (size_t)roi.width;
+    }
 
     const T* src = _src.ptr<T>(0);
     T* dst = _dst.ptr<T>(0);
-    const unsigned char* mask = _mask.ptr<unsigned char>(0);
-    size_t mask_step = _mask.step;
+    const uchar* mask = _mask.ptr<uchar>(0);
 
-    int i = 0, j;
     switch (type)
     {
     case THRESH_BINARY:
-        for (; i < roi.height; i++, src += src_step, dst += dst_step, mask += mask_step)
-            for (j = 0; j < roi.width; j++)
-                if (mask[j/cn] != 0)
-                    dst[j] = threshBinary<T>(src[j], thresh, maxval);
+        threshGenericWithMaskImpl<THRESH_BINARY, T>(src, src_step, dst, dst_step, mask, mask_step, roi, cn, thresh, maxval);
         return;
 
     case THRESH_BINARY_INV:
-        for (; i < roi.height; i++, src += src_step, dst += dst_step, mask += mask_step)
-            for (j = 0; j < roi.width; j++)
-                if (mask[j/cn] != 0)
-                    dst[j] = threshBinaryInv<T>(src[j], thresh, maxval);
+        threshGenericWithMaskImpl<THRESH_BINARY_INV, T>(src, src_step, dst, dst_step, mask, mask_step, roi, cn, thresh, maxval);
         return;
 
     case THRESH_TRUNC:
-        for (; i < roi.height; i++, src += src_step, dst += dst_step, mask += mask_step)
-            for (j = 0; j < roi.width; j++)
-                if (mask[j/cn] != 0)
-                    dst[j] = threshTrunc<T>(src[j], thresh);
+        threshGenericWithMaskImpl<THRESH_TRUNC, T>(src, src_step, dst, dst_step, mask, mask_step, roi, cn, thresh, maxval);
         return;
 
     case THRESH_TOZERO:
-        for (; i < roi.height; i++, src += src_step, dst += dst_step, mask += mask_step)
-            for (j = 0; j < roi.width; j++)
-                if (mask[j/cn] != 0)
-                    dst[j] = threshToZero<T>(src[j], thresh);
+        threshGenericWithMaskImpl<THRESH_TOZERO, T>(src, src_step, dst, dst_step, mask, mask_step, roi, cn, thresh, maxval);
         return;
 
     case THRESH_TOZERO_INV:
-        for (; i < roi.height; i++, src += src_step, dst += dst_step, mask += mask_step)
-            for (j = 0; j < roi.width; j++)
-                if (mask[j/cn] != 0)
-                    dst[j] = threshToZeroInv<T>(src[j], thresh);
+        threshGenericWithMaskImpl<THRESH_TOZERO_INV, T>(src, src_step, dst, dst_step, mask, mask_step, roi, cn, thresh, maxval);
         return;
 
     default:
